@@ -5,6 +5,14 @@
  * Окремий FreeRTOS таск (8KB стек) для завантаження firmware по HTTP,
  * валідації (magic byte, board match, SHA256), запису в OTA партицію,
  * і перезавантаження. Модулі продовжують працювати під час download.
+ *
+ * Статус у SharedState:
+ *   _ota.status   — "idle" | "downloading" | "verifying" | "rebooting" | "error"
+ *   _ota.progress — 0..100
+ *   _ota.target   — цільова версія прошивки
+ *   _ota.error    — коротка МАШИННА причина відмови (людський текст — у логах).
+ *                   MqttService віддає її хмарі в {prefix}/ota, тож набір кодів
+ *                   є контрактом: docs/CLOUD_INTEGRATION.md §7.
  */
 
 #include "modesp/services/ota_handler.h"
@@ -51,6 +59,10 @@ static void set_error(const char* err) {
     if (s_state) s_state->set("_ota.error", err);
 }
 
+static void set_target(const char* version) {
+    if (s_state) s_state->set("_ota.target", version);
+}
+
 // ── OTA task (окремий FreeRTOS таск, 8KB стек) ──────────────────
 
 static void ota_task(void* arg) {
@@ -58,6 +70,7 @@ static void ota_task(void* arg) {
 
     ESP_LOGI(TAG, "OTA task started: version=%s, url=%s", params->version, params->url);
 
+    set_target(params->version);
     set_status("downloading");
     set_progress(0);
     set_error("");
@@ -67,7 +80,7 @@ static void ota_task(void* arg) {
     if (!update_partition) {
         ESP_LOGE(TAG, "No OTA partition found");
         set_status("error");
-        set_error("No OTA partition");
+        set_error("no_ota_partition");
         s_ota_in_progress.store(false);
         vTaskDelete(nullptr);
         return;
@@ -88,7 +101,7 @@ static void ota_task(void* arg) {
     if (!http_client) {
         ESP_LOGE(TAG, "Failed to init HTTP client");
         set_status("error");
-        set_error("HTTP init failed");
+        set_error("http_init_failed");
         s_ota_in_progress.store(false);
         vTaskDelete(nullptr);
         return;
@@ -98,7 +111,7 @@ static void ota_task(void* arg) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP open failed: %s", esp_err_to_name(err));
         set_status("error");
-        set_error("HTTP connect failed");
+        set_error("http_connect_failed");
         esp_http_client_cleanup(http_client);
         s_ota_in_progress.store(false);
         vTaskDelete(nullptr);
@@ -113,8 +126,8 @@ static void ota_task(void* arg) {
     if (status_code != 200) {
         ESP_LOGE(TAG, "HTTP error: status %d", status_code);
         set_status("error");
-        char err_msg[48];
-        snprintf(err_msg, sizeof(err_msg), "HTTP %d", status_code);
+        char err_msg[32];
+        snprintf(err_msg, sizeof(err_msg), "http_%d", status_code);
         set_error(err_msg);
         esp_http_client_close(http_client);
         esp_http_client_cleanup(http_client);
@@ -127,7 +140,7 @@ static void ota_task(void* arg) {
         ESP_LOGE(TAG, "Firmware too large: %d > %lu",
                  content_length, (unsigned long)update_partition->size);
         set_status("error");
-        set_error("Firmware too large");
+        set_error("firmware_too_large");
         esp_http_client_close(http_client);
         esp_http_client_cleanup(http_client);
         s_ota_in_progress.store(false);
@@ -141,7 +154,7 @@ static void ota_task(void* arg) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
         set_status("error");
-        set_error("OTA begin failed");
+        set_error("ota_begin_failed");
         esp_http_client_close(http_client);
         esp_http_client_cleanup(http_client);
         s_ota_in_progress.store(false);
@@ -165,7 +178,7 @@ static void ota_task(void* arg) {
         if (read_len < 0) {
             ESP_LOGE(TAG, "HTTP read error at %d bytes", received_total);
             set_status("error");
-            set_error("Download error");
+            set_error("download_error");
             download_ok = false;
             break;
         }
@@ -180,7 +193,7 @@ static void ota_task(void* arg) {
                 ESP_LOGE(TAG, "Invalid magic byte 0x%02X (expected 0xE9)",
                          static_cast<uint8_t>(buf[0]));
                 set_status("error");
-                set_error("Invalid firmware file");
+                set_error("invalid_firmware");
                 download_ok = false;
                 break;
             }
@@ -204,10 +217,7 @@ static void ota_task(void* arg) {
                     ESP_LOGE(TAG, "Board mismatch: running '%s', incoming '%s'",
                              running_name, incoming_name);
                     set_status("error");
-                    char err_msg[96];
-                    snprintf(err_msg, sizeof(err_msg),
-                             "Board mismatch: %.32s vs %.32s", running_name, incoming_name);
-                    set_error(err_msg);
+                    set_error("board_mismatch");
                     download_ok = false;
                     break;
                 }
@@ -220,7 +230,7 @@ static void ota_task(void* arg) {
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "OTA write failed: %s", esp_err_to_name(err));
             set_status("error");
-            set_error("Flash write failed");
+            set_error("flash_write_failed");
             download_ok = false;
             break;
         }
@@ -254,7 +264,7 @@ static void ota_task(void* arg) {
     if (received_total < 256) {
         ESP_LOGE(TAG, "Firmware too small: %d bytes", received_total);
         set_status("error");
-        set_error("Firmware too small");
+        set_error("firmware_too_small");
         esp_ota_abort(ota_handle);
         mbedtls_sha256_free(&sha_ctx);
         s_ota_in_progress.store(false);
@@ -287,7 +297,7 @@ static void ota_task(void* arg) {
             ESP_LOGE(TAG, "  got:      %s", sha_hex);
             ESP_LOGE(TAG, "  expected: %s", expected);
             set_status("error");
-            set_error("Checksum mismatch");
+            set_error("checksum_mismatch");
             esp_ota_abort(ota_handle);
             s_ota_in_progress.store(false);
             vTaskDelete(nullptr);
@@ -307,7 +317,7 @@ static void ota_task(void* arg) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA validation failed: %s", esp_err_to_name(err));
         set_status("error");
-        set_error("OTA validation failed");
+        set_error("ota_validation_failed");
         s_ota_in_progress.store(false);
         vTaskDelete(nullptr);
         return;
@@ -318,7 +328,7 @@ static void ota_task(void* arg) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Set boot partition failed: %s", esp_err_to_name(err));
         set_status("error");
-        set_error("Set boot partition failed");
+        set_error("set_boot_partition_failed");
         s_ota_in_progress.store(false);
         vTaskDelete(nullptr);
         return;

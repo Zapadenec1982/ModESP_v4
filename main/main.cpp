@@ -163,6 +163,7 @@ extern "C" void app_main(void)
         app.state().set("_ota.status", "idle");
         app.state().set("_ota.progress", static_cast<int32_t>(0));
         app.state().set("_ota.error", "");
+        app.state().set("_ota.target", "");
     }
 
     // WatchdogService needs ModuleManager reference

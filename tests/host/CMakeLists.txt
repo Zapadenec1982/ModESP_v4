@@ -97,6 +97,17 @@ target_compile_options(test_runner PRIVATE
     "-include${HOST_PREFIX}"
 )
 
+# ── Файли логера в build-дереві ──
+# DataLogger пише в MODESP_LOG_DIR; за замовчуванням це /data/log, куди на
+# машині розробника прав нема. Перенаправляємо в build/, щоб тести backfill
+# (ре-штампування міток, sync-курсор, ротація) реально працювали з файлами.
+set(TEST_LOG_DIR "${CMAKE_CURRENT_BINARY_DIR}/testdata/log")
+file(MAKE_DIRECTORY "${TEST_LOG_DIR}")
+target_compile_definitions(test_runner PRIVATE
+    MODESP_LOG_DIR="${TEST_LOG_DIR}"
+)
+message(STATUS "  LOG DIR: ${TEST_LOG_DIR}")
+
 # ── Windows-specific definitions ──
 if(WIN32)
     target_compile_definitions(test_runner PRIVATE

@@ -16,6 +16,7 @@
 #include "modesp/base_module.h"
 #include "esp_http_server.h"
 #include "mqtt_client.h"
+#include "mqtt_topics.h"
 
 namespace modesp {
 
@@ -70,8 +71,9 @@ private:
     uint32_t reconnect_delay_ms_ = 5000;
     static constexpr uint32_t MAX_RECONNECT_MS = 300000; // 5 min
 
-    // Delta-publish cache (аналогічно MqttService)
-    static constexpr size_t MAX_PUBLISH_KEYS = 56;
+    // Delta-publish cache (аналогічно MqttService).
+    // Межа = кількість згенерованих ключів: константа розійшлася б з генератором.
+    static constexpr size_t MAX_PUBLISH_KEYS = gen::MQTT_PUBLISH_COUNT;
     char last_payloads_[MAX_PUBLISH_KEYS][16] = {};
     uint32_t last_version_ = 0;
 

@@ -7,6 +7,7 @@ Reads module manifests and project.json, validates, and generates:
   2. generated/state_meta.h    — constexpr metadata for API validation
   3. generated/mqtt_topics.h   — MQTT topic strings
   4. generated/display_screens.h — display/LCD menu data
+  5. docs/event_types.json     — таблиця типів подій (контракт з хмарою)
 
 WebUI (data/www/) is STATIC — not generated. It loads ui.json at runtime.
 
@@ -1171,6 +1172,114 @@ class MqttTopicsGenerator:
         return "\n".join(lines)
 
 
+class EventTypesGenerator:
+    """Generates docs/event_types.json — таблиця типів подій журналу.
+
+    Джерело істини — enum EventType у datalogger_module.h: саме ці номери
+    лежать у флеші польових пристроїв і приїжджають у backfill як поле `ty`.
+    Хмара підписує архівні події за цією таблицею, тож файл комітиться в repo
+    і звіряється в CI з обох боків.
+
+    Імʼя типу виводиться механічно (EVENT_ прибирається, решта в нижній
+    регістр), крім випадків з анотацією `@cloud <name>` — вона потрібна там,
+    де скорочення в C++ треба розгорнути в читабельне імʼя (CONT_RUN →
+    continuous_run).
+    """
+
+    HEADER = PROJECT_ROOT / "modules" / "datalogger" / "include" / "datalogger_module.h"
+    VERSION = 1
+
+    ENUM_RE = re.compile(r"enum\s+EventType\s*:\s*uint8_t\s*\{(.*?)\};", re.S)
+    ENTRY_RE = re.compile(
+        r"^\s*(EVENT_[A-Z0-9_]+)\s*=\s*(\d+)\s*,?(?:\s*(?://|///<)(.*))?$")
+    CLOUD_RE = re.compile(r"@cloud\s+([a-z][a-z0-9_]*)")
+
+    def parse(self, header_path=None):
+        """Парсить enum → {id: name}. Кидає ValueError на розбіжності."""
+        path = Path(header_path) if header_path else self.HEADER
+        text = path.read_text(encoding="utf-8")
+
+        m = self.ENUM_RE.search(text)
+        if not m:
+            raise ValueError(f"enum EventType не знайдено у {path}")
+
+        types = {}
+        symbols = {}
+        for line in m.group(1).splitlines():
+            entry = self.ENTRY_RE.match(line)
+            if not entry:
+                continue
+            symbol, raw_id, comment = entry.group(1), entry.group(2), entry.group(3) or ""
+            type_id = int(raw_id)
+
+            if type_id in types:
+                raise ValueError(
+                    f"Дубльований номер типу події {type_id}: "
+                    f"{symbols[type_id]} і {symbol}")
+
+            cloud = self.CLOUD_RE.search(comment)
+            name = cloud.group(1) if cloud else symbol[len("EVENT_"):].lower()
+
+            if name in types.values():
+                dup = next(k for k, v in types.items() if v == name)
+                raise ValueError(
+                    f"Дубльоване імʼя типу події '{name}': {dup} і {type_id}")
+
+            types[type_id] = name
+            symbols[type_id] = symbol
+
+        if not types:
+            raise ValueError(f"enum EventType порожній у {path}")
+
+        missing = [n for n in range(1, max(types) + 1) if n not in types]
+        if missing:
+            raise ValueError(f"Пропущені номери типів подій: {missing}")
+
+        return types
+
+    @staticmethod
+    def check_frozen(types, committed):
+        """Звіряє свіжу таблицю з уже закомміченою.
+
+        Номер типу — контракт із прошитими пристроями: у флеші польових
+        контролерів лежать записи зі старими номерами, а хмара підписує архів
+        за цією таблицею. Тому наявні записи мінятися не можуть — лише
+        додаватися нові. Повертає список порушень (порожній = все гаразд).
+        """
+        violations = []
+        old_types = (committed or {}).get("types", {})
+        for raw_id, old_name in sorted(old_types.items(), key=lambda kv: int(kv[0])):
+            type_id = int(raw_id)
+            if type_id not in types:
+                violations.append(
+                    f"тип {type_id} ('{old_name}') зник з enum EventType — "
+                    f"номери можна лише додавати")
+            elif types[type_id] != old_name:
+                violations.append(
+                    f"тип {type_id} перейменовано: '{old_name}' → "
+                    f"'{types[type_id]}' — номер уже у флеші польових пристроїв")
+        return violations
+
+    def generate(self, header_path=None, committed=None):
+        types = self.parse(header_path)
+
+        violations = self.check_frozen(types, committed)
+        if violations:
+            raise ValueError(
+                "таблиця типів подій розійшлася з docs/event_types.json:\n  - "
+                + "\n  - ".join(violations))
+
+        doc = {
+            "version": self.VERSION,
+            "_comment": ("Generated from enum EventType in "
+                         "modules/datalogger/include/datalogger_module.h. "
+                         "Numbers are a contract with flashed field devices: "
+                         "append only, never renumber."),
+            "types": {str(k): types[k] for k in sorted(types)},
+        }
+        return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
 class DisplayScreensGenerator:
     """Generates generated/display_screens.h for LCD/OLED menus."""
 
@@ -1464,6 +1573,27 @@ def main():
     with open(display_path, "w", encoding="utf-8") as f:
         f.write(display_h)
     print(f"  + {display_path}")
+    files_written += 1
+
+    # 4b. docs/event_types.json — контракт таблиці типів подій з хмарою
+    evt_gen = EventTypesGenerator()
+    evt_path = PROJECT_ROOT / "docs" / "event_types.json"
+    committed = None
+    if evt_path.exists():
+        try:
+            with open(evt_path, "r", encoding="utf-8") as f:
+                committed = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"WARNING: не вдалося прочитати {evt_path} для звірки: {e}")
+    try:
+        evt_json = evt_gen.generate(committed=committed)
+    except ValueError as e:
+        print(f"ERROR: event_types.json: {e}")
+        sys.exit(1)
+    evt_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(evt_path, "w", encoding="utf-8") as f:
+        f.write(evt_json)
+    print(f"  + {evt_path}")
     files_written += 1
 
     # 5. features_config.h (only if resolver available)

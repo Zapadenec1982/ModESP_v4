@@ -52,6 +52,23 @@ python tools/generate_ui.py
 | **Ask First** | `.rules/`, `CLAUDE.md`, `partitions.csv`, root CMakeLists, delete files, push |
 | **Forbidden** | Commit secrets, edit `generated/`, `data/ui.json`, `data/www/bundle.*` |
 
+## Cloud Contracts
+
+Formats the cloud already parses. Changing them breaks devices in the field or the archive:
+
+- **`EventType` numbers** (`modules/datalogger/include/datalogger_module.h`) — append only, never
+  renumber and never rename an existing one. Flashed controllers hold records with the old numbers,
+  and the cloud labels the archive by them. Annotate a cloud-facing name with `///< @cloud <name>`;
+  the table is generated into `docs/event_types.json` (committed — the cloud verifies against it in
+  CI) and `generate_ui.py` fails the build if an existing number moved.
+- **Backfill payloads** (`{prefix}/backfill`, `/backfill/events`) — fields are additive only.
+- **OTA reason codes** in `_ota.error` — the cloud maps them to operator messages; keep the set in
+  `docs/CLOUD_INTEGRATION.md` §7 in sync.
+- **Publish-cache bounds** — derive from `gen::MQTT_PUBLISH_COUNT`, never a literal: a stale
+  literal silently drops the tail of the key list from publishing.
+
+→ Full protocol: `docs/CLOUD_INTEGRATION.md`
+
 ## Patterns
 
 - Modules extend `BaseModule` (on_init, on_update, on_stop, on_message)

@@ -702,7 +702,7 @@ class TestMqttTopicsFullProject:
         gen = MqttTopicsGenerator()
         result = gen.generate(all_manifests)
         # auto-counted across 5 modules (equipment+protection+thermostat+defrost+datalogger)
-        assert "MQTT_PUBLISH_COUNT = 53" in result
+        assert "MQTT_PUBLISH_COUNT = 55" in result
 
     def test_subscribe_count(self, all_manifests):
         """Загальна кількість MQTT subscribe topics."""
@@ -719,6 +719,10 @@ class TestMqttTopicsFullProject:
         assert '"protection.alarm_active"' in result
         assert '"thermostat.temperature"' in result
         assert '"defrost.active"' in result
+        # Двері: хмара чекає на equipment.door_open наживо, а не лише в backfill,
+        # а has_door_contact дає звітам відрізнити «не відкривали» від «датчика нема»
+        assert '"equipment.door_open"' in result
+        assert '"equipment.has_door_contact"' in result
 
 
 # ═══════════════════════════════════════════════════════════════
