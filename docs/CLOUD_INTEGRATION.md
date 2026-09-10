@@ -33,7 +33,11 @@ The prefix can be overridden manually via NVS or the HTTP API.
 | `{prefix}/cmd/{key}` | Cloud -> Device | 0 | - | Commands: set parameter value |
 | `{prefix}/status` | Device -> Cloud | 1 | Yes | LWT: `online` on connect, `offline` on ungraceful disconnect |
 | `{prefix}/heartbeat` | Device -> Cloud | 0 | No | JSON metadata every 30s |
-| `{prefix}/state/_ota.*` | Device -> Cloud | 0 | No | OTA progress: `_ota.status`, `_ota.progress`, `_ota.error` |
+| `{prefix}/backfill` | Device -> Cloud | 1 | No | Historical temperature batch (see §8) |
+| `{prefix}/backfill/events` | Device -> Cloud | 1 | No | Historical event batch (see §8) |
+| `{prefix}/backfill/done` | Device -> Cloud | 1 | No | Empty payload: backfill complete |
+| `{prefix}/ota` | Device -> Cloud | 1 | No | OTA progress and failure reason (see §7) |
+| `{prefix}/state/_ota.*` | Device -> Cloud | 0 | No | OTA progress for the local HTTP UI — the cloud rejects `_`-prefixed state keys by design, so it reads `{prefix}/ota` instead |
 
 The device subscribes using a single wildcard: `{prefix}/cmd/+`. Incoming keys are validated against `STATE_META` (generated from module manifests). Unknown or non-writable keys are rejected with a log warning.
 
@@ -73,11 +77,11 @@ Cloud can request a complete re-publish of all state by sending any payload to `
 
 ## 4. Telemetry
 
-### Published Keys (50 keys)
+### Published Keys (58 keys)
 
-Telemetry keys are auto-generated from module manifests into `generated/mqtt_topics.h`. The 50 published keys cover:
+Telemetry keys are auto-generated from module manifests into `generated/mqtt_topics.h`. The published keys cover:
 
-- **equipment** (6): `air_temp`, `evap_temp`, `cond_temp`, `compressor`, `defrost_relay`, `sensor1_ok`
+- **equipment** (8): `air_temp`, `evap_temp`, `cond_temp`, `compressor`, `defrost_relay`, `sensor1_ok`, `door_open`, `has_door_contact`
 - **protection** (21): `lockout`, `alarm_active`, `alarm_code`, 10 alarm flags, compressor statistics (`starts_1h`, `duty`, `run_time`, `hours`, etc.)
 - **thermostat** (11): `temperature`, `req.compressor`, `req.evap_fan`, `req.cond_fan`, `state`, `comp_on_time`, `comp_off_time`, `night_active`, `effective_setpoint`, `display_temp`
 - **defrost** (9): `active`, `phase`, `state`, `phase_timer`, `interval_timer`, `defrost_count`, `last_termination`, `consecutive_timeouts`, `req.compressor`, `req.defrost_relay`
@@ -85,9 +89,20 @@ Telemetry keys are auto-generated from module manifests into `generated/mqtt_top
 
 Additionally, 3 system keys are published during OTA: `_ota.status`, `_ota.progress`, `_ota.error`.
 
+`door_open` is published live, not only through backfill. Door openings are edge events: a
+device that never loses its connection would otherwise report none of them, and the door
+section of a cloud report would stay empty until the first outage filled it in retroactively.
+`has_door_contact` lets a report distinguish "the door was never opened" from "this device has
+no door sensor".
+
 ### Delta-Publish
 
-To minimize bandwidth, only values that have changed since the last publish cycle are sent. The `MqttService` maintains a cache of last published payloads (`last_payloads_[56][16]` — 16 bytes per key). Each publish cycle (every 1 second), the service compares the current formatted value against the cache. If identical, the publish is skipped.
+To minimize bandwidth, only values that have changed since the last publish cycle are sent. The `MqttService` maintains a cache of last published payloads (`last_payloads_[MAX_PUBLISH_KEYS][16]` — 16 bytes per key). Each publish cycle (every 1 second), the service compares the current formatted value against the cache. If identical, the publish is skipped.
+
+`MAX_PUBLISH_KEYS` is **derived** from `gen::MQTT_PUBLISH_COUNT + SYS_STATE_COUNT`, not written as a
+literal. The cache is indexed by that number, so a hand-maintained bound silently drops the tail of
+the key list from publishing once the manifests grow past it — which is exactly what had happened:
+with 56 manifest keys and a bound of 56, the three `_ota.*` system keys were never published at all.
 
 On initial connection, `last_version_` is reset to 0, forcing a full publish of all keys.
 
@@ -191,23 +206,63 @@ OTA runs in a separate FreeRTOS task (8 KB stack, priority 5) to avoid blocking 
 
 ### Status Feedback
 
-OTA progress is published via `SharedState` keys that appear on MQTT:
+OTA state lives in `SharedState` and is reported to the cloud on its own topic, `{prefix}/ota`:
 
 | Key | Values |
 |---|---|
-| `_ota.status` | `downloading`, `verifying`, `rebooting`, `error` |
+| `_ota.status` | `idle`, `downloading`, `verifying`, `rebooting`, `error` |
 | `_ota.progress` | `0` to `100` |
-| `_ota.error` | Error description or empty string |
+| `_ota.target` | Target firmware version (empty outside an OTA) |
+| `_ota.error` | Short **machine** reason code, or empty string. Human-readable detail goes to the log. |
+
+**Why a separate topic.** The cloud rejects every state key starting with `_` — a deliberate guard
+against overwriting internal state fields (`__proto__`, `constructor`, and friends). That guard
+must stay, so it also rejects every `state/_ota.*` message and logs a warning per progress
+percent. Without a dedicated topic the cloud can only infer success indirectly (comparing `fw` in
+the heartbeat against the target version) and cannot detect failure at all — it waits out its OTA
+timeout and records `error = 'timeout'`, even though the device knew the exact cause within
+seconds. `state/_ota.*` is still published for the local HTTP interface.
+
+Payload (QoS 1, not retained):
+
+```
+{prefix}/ota  <-  {"v":1,"st":"downloading","p":40,"ver":"1.3.0"}
+{prefix}/ota  <-  {"v":1,"st":"error","p":62,"e":"checksum_mismatch","ver":"1.3.0"}
+{prefix}/ota  <-  {"v":1,"st":"rebooting","p":100,"ver":"1.3.0"}
+```
+
+| Field | Meaning |
+|---|---|
+| `v` | Payload version (`1`) |
+| `st` | `downloading` \| `verifying` \| `rebooting` \| `error` |
+| `p` | Download progress, 0-100 |
+| `e` | Failure reason — **only** when `st == "error"` |
+| `ver` | Target firmware version, when known |
+
+Status changes are always reported; progress is reported once per 10% so that a slow download does
+not turn into a hundred QoS 1 messages.
 
 ### Error Cases
 
-- HTTP connection failure or non-200 status
-- Firmware too large for partition
-- Invalid magic byte (not an ESP firmware)
-- Board/project name mismatch
-- SHA256 checksum mismatch
-- Flash write failure
-- Firmware too small (< 256 bytes)
+`e` carries one of a fixed set of reason codes. It is meant for machine handling — the cloud maps
+the code to an operator-facing message, so the set is part of the contract:
+
+| Code | Cause |
+|---|---|
+| `no_ota_partition` | No OTA partition available |
+| `http_init_failed` | HTTP client could not be created |
+| `http_connect_failed` | Could not open the connection |
+| `http_<status>` | Non-200 HTTP status, e.g. `http_404` |
+| `firmware_too_large` | Image larger than the target partition |
+| `firmware_too_small` | Image under 256 bytes |
+| `invalid_firmware` | Magic byte is not `0xE9` |
+| `board_mismatch` | `esp_app_desc_t` project name differs from the running firmware |
+| `ota_begin_failed` | `esp_ota_begin()` failed |
+| `download_error` | Connection dropped mid-download |
+| `flash_write_failed` | `esp_ota_write()` failed |
+| `checksum_mismatch` | SHA256 of the download differs from the expected value |
+| `ota_validation_failed` | `esp_ota_end()` CRC32 validation failed |
+| `set_boot_partition_failed` | `esp_ota_set_boot_partition()` failed |
 
 ### Partition Layout
 
@@ -218,7 +273,75 @@ ota_1:  0x190000 - 0x2FFFFF  (1472 KB)
 
 The device alternates between `ota_0` and `ota_1`. The currently running partition is preserved; the update is written to the other one.
 
-## 8. TLS
+## 8. Historical Backfill
+
+While MQTT is down the device keeps logging to LittleFS. On reconnect it replays everything the
+cloud has not seen yet, so an outage leaves no hole in the archive.
+
+Batches of 10 records go out once per second — 60 messages/minute against the cloud's limit of
+100, a deliberate margin. The sync cursor advances **only** after the publish is accepted into the
+outbox; on a failed or full outbox the records stay marked unsynced rather than being lost.
+
+```
+{prefix}/backfill         <-  {"v":1,"r":[{"t":1800000060,"a":45,"e":-120,"c":350,"s":40}, ...]}
+{prefix}/backfill/events  <-  {"v":1,"e":[{"t":1800000061,"ty":8}, ...]}
+{prefix}/backfill/done    <-  (empty payload)
+```
+
+| Field | Meaning |
+|---|---|
+| `t` | UNIX timestamp, seconds |
+| `a`, `e`, `c`, `s` | air / evaporator / condenser / setpoint, x10 (`-32768` = no data) |
+| `ty` | Event type — see `docs/event_types.json` |
+| `ap` | **Present and `1` only when the timestamp is approximate** (see below) |
+
+### Event Types
+
+The event type numbers are a contract with devices already in the field: records with old numbers
+sit in their flash right now, so numbers are **append-only and never renumbered**. The table is
+generated from `enum EventType` (`modules/datalogger/include/datalogger_module.h`) into
+**`docs/event_types.json`**, which is committed so the cloud can verify its own table against it
+in CI. `tools/generate_ui.py` refuses to regenerate the file if an existing number changed or
+disappeared.
+
+### Timestamps Before Clock Sync
+
+The device has **no hardware RTC**. After a power cut the clock starts from zero, so records made
+before the first SNTP sync carry an uptime value, not an epoch — and the cloud silently drops
+anything below `MIN_VALID_EPOCH` (1700000000). That is the exact scenario backfill exists for: the
+power comes back, the controller runs and logs honestly, but the router is still booting, and four
+hours later every one of those records would be thrown away.
+
+Timestamps are therefore recovered **on read**. Uptime is monotonic from start, and at the moment
+of synchronization both quantities are known:
+
+```
+boot_epoch = epoch_now - uptime_now
+t_real     = t_uptime + boot_epoch
+```
+
+The error is the SNTP error itself — fractions of a second. Three consequences:
+
+1. **Within the current session the time is exact** and `ap` is absent. `esp_restart()` preserves
+   ESP32 system time, so the STA watchdog restart does not invalidate an already synced clock.
+2. **Records made before the clock was ever set are held, not sent.** They stay on flash with the
+   cursor unmoved until synchronization, then go out with a real timestamp. Sending them earlier
+   would advance the cursor past records the cloud is about to drop.
+3. **Earlier sessions are bounded, not guessed.** The equation only holds inside one session: each
+   power cut resets uptime. Sessions are told apart by **write position** — the device records
+   where each log file ended at boot, so anything written past that mark belongs to the current
+   session regardless of what its timestamp says. Records from earlier sessions are bounded on both
+   sides — later than `last_known_epoch` (persisted to NVS every 15 minutes while the clock is
+   good), earlier than the current session's start — and are sent with `"ap":1`. Engineering views
+   should show these points; a HACCP report should exclude them.
+
+With no lower bound at all (a device that has never once synced its clock) the timestamp is left as
+it is and the cloud drops the record. In a temperature log an invented timestamp is worse than an
+admitted gap: an inspector accepts a gap and does not accept a fabricated record. Exact time across
+a power cut is not solvable in software — it needs a real-time clock (DS3231 or similar) on the next
+board revision, and until then it is a known limit of the product, not a firmware defect.
+
+## 9. TLS
 
 When the broker port is 8883 or the URI starts with `mqtts://`, TLS is enabled automatically:
 
@@ -230,7 +353,7 @@ This uses the ESP-IDF built-in CA certificate bundle, which includes Let's Encry
 
 The MQTT task stack is set to 4 KB, with 1 KB inbound and 1 KB outbound buffers. Auto-reconnect is disabled (managed manually with exponential backoff).
 
-## 9. WiFi Resilience
+## 10. WiFi Resilience
 
 The firmware is designed to maintain connectivity in harsh industrial environments where WiFi may be intermittent.
 
@@ -263,7 +386,7 @@ While in AP mode, if STA credentials exist, the device periodically probes for t
 
 In STA mode, the device tracks cumulative disconnect time. If total disconnect exceeds 10 minutes, the device performs a full restart (`esp_restart()`). The disconnect counter resets after 1 hour of stable connection.
 
-## 10. MQTT Reconnect
+## 11. MQTT Reconnect
 
 The MQTT client uses its own reconnection logic with exponential backoff, independent of WiFi:
 
@@ -274,7 +397,7 @@ The MQTT client uses its own reconnection logic with exponential backoff, indepe
 
 Reconnects triggered by configuration changes (HTTP API, `_set_tenant`) are deferred to the main loop via `reconnect_requested_` flag to avoid race conditions with the httpd task.
 
-## 11. Home Assistant Auto-Discovery
+## 12. Home Assistant Auto-Discovery
 
 On every MQTT connect, the device publishes Home Assistant MQTT discovery messages for 22 entities:
 
@@ -289,7 +412,7 @@ Discovery topics follow the HA convention: `homeassistant/{type}/modesp_{device_
 
 Each entity includes availability tracking via the `{prefix}/status` topic (`online`/`offline`).
 
-## 12. HTTP Configuration API
+## 13. HTTP Configuration API
 
 The MQTT service registers local HTTP endpoints for configuration:
 

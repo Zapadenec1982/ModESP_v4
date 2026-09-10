@@ -66,7 +66,9 @@
       "equipment.cond_temp",
       "equipment.compressor",
       "equipment.defrost_relay",
-      "equipment.sensor1_ok"
+      "equipment.sensor1_ok",
+      "equipment.door_open",
+      "equipment.has_door_contact"
     ],
     "subscribe": [
       "equipment.ntc_beta",

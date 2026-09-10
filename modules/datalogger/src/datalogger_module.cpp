@@ -32,11 +32,20 @@ DataLoggerModule::DataLoggerModule()
 
 // ── Час: UNIX epoch якщо SNTP синхронізовано, інакше uptime ──
 
-uint32_t DataLoggerModule::current_timestamp() const {
+uint32_t DataLoggerModule::clock_epoch() const {
     time_t now = time(nullptr);
-    if (now > 1700000000) return static_cast<uint32_t>(now);  // SNTP OK
-    // Fallback: uptime в секундах
+    return (now > 0) ? static_cast<uint32_t>(now) : 0;
+}
+
+uint32_t DataLoggerModule::clock_uptime() const {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000000ULL);
+}
+
+uint32_t DataLoggerModule::current_timestamp() const {
+    uint32_t epoch = clock_epoch();
+    if (epoch >= modesp::MIN_VALID_EPOCH) return epoch;  // SNTP OK
+    // Fallback: uptime в секундах — мітка відновлюється на читанні (див. restamp)
+    return clock_uptime();
 }
 
 // ── Допоміжна: int16 → JSON число або "null" ──
@@ -75,7 +84,7 @@ void DataLoggerModule::migrate_old_format() {
 
             // Використовуємо temp_buf_ як тимчасовий буфер (16 записів × 16 байт = 256 байт)
             // Копіюємо блоками
-            FILE* tmp = fopen("/data/log/_trunc.tmp", "wb");
+            FILE* tmp = fopen(TRUNC_TMP_FILE, "wb");
             if (!tmp) { fclose(f); continue; }
 
             TempRecord rec;
@@ -88,7 +97,7 @@ void DataLoggerModule::migrate_old_format() {
             fclose(tmp);
 
             remove(files[i]);
-            rename("/data/log/_trunc.tmp", files[i]);
+            rename(TRUNC_TMP_FILE, files[i]);
         }
     }
 }
@@ -101,6 +110,10 @@ bool DataLoggerModule::on_init() {
 
     // Міграція старого формату (8/12 bytes → 16 bytes)
     migrate_old_format();
+
+    // Межа «поточна сесія / попередні» — знімається після міграції (вона
+    // обрізає partial-записи) і до першого запису цієї сесії.
+    capture_session_start();
 
     sync_settings();
     load_sync_pos();
@@ -192,6 +205,9 @@ void DataLoggerModule::on_update(uint32_t dt_ms) {
     if (!read_bool("datalogger.enabled", true)) return;
 
     sync_settings();
+
+    // Зсув сесії + періодична фіксація «останнього відомого часу»
+    update_boot_epoch(dt_ms);
 
     // 1. Семплювання температури (до 6 каналів)
     sample_timer_ms_ += dt_ms;
@@ -427,13 +443,20 @@ void DataLoggerModule::rotate_if_needed(const char* path, size_t max_size) {
     // (file=0, яку щойно видалили), її незасинхронений залишок втрачено за
     // ретенцією — нова .old (=старий current) ще не синкалась, тож читаємо з 0.
     // Без цього ротація під час MQTT-offline «осиротила» б увесь offline-період.
+    // Межа сесії переїжджає так само, як sync-курсор: була в current — тепер у
+    // .old з тим самим offset; була у видаленій .old — усе, що лишилось,
+    // записано в поточній сесії, тож межа стає нулем нової .old.
     if (strcmp(path, TEMP_FILE) == 0) {
         if (temp_sync_file_ == 0) temp_sync_offset_ = 0;
         temp_sync_file_ = 0;
+        if (temp_session_file_ == 0) temp_session_offset_ = 0;
+        temp_session_file_ = 0;
         save_sync_pos();
     } else if (strcmp(path, EVENT_FILE) == 0) {
         if (event_sync_file_ == 0) event_sync_offset_ = 0;
         event_sync_file_ = 0;
+        if (event_session_file_ == 0) event_session_offset_ = 0;
+        event_session_file_ = 0;
         save_sync_pos();
     }
 
@@ -662,10 +685,111 @@ void DataLoggerModule::save_sync_position() {
              event_sync_file_, (unsigned long)event_sync_offset_);
 }
 
+// ── Відновлення часу: зсув сесії ─────────────────────────────
+
+void DataLoggerModule::capture_session_start() {
+    struct stat st;
+    temp_session_file_   = 1;
+    temp_session_offset_ = (stat(TEMP_FILE, &st) == 0)
+                           ? static_cast<uint32_t>(st.st_size) : 0;
+    event_session_file_   = 1;
+    event_session_offset_ = (stat(EVENT_FILE, &st) == 0)
+                            ? static_cast<uint32_t>(st.st_size) : 0;
+}
+
+void DataLoggerModule::update_boot_epoch(uint32_t dt_ms) {
+    uint32_t epoch = clock_epoch();
+    if (epoch < modesp::MIN_VALID_EPOCH) return;  // годинник ще не синхронізовано
+
+    if (boot_epoch_ == 0) {
+        // Перша синхронізація в цій сесії: обидві величини відомі одночасно.
+        uint32_t up = clock_uptime();
+        boot_epoch_ = (epoch > up) ? (epoch - up) : 1;  // 0 = «не синхронізовано»
+        ESP_LOGI(TAG, "Годинник синхронізовано: boot_epoch=%lu (uptime=%lu), "
+                      "мітки до синхронізації відновлюються зсувом",
+                 (unsigned long)boot_epoch_, (unsigned long)up);
+        // Одразу фіксуємо межу знання часу для наступного завантаження
+        modesp::nvs_helper::write_i32("dlog", "lke", static_cast<int32_t>(epoch));
+        epoch_save_timer_ms_ = 0;
+        return;
+    }
+
+    epoch_save_timer_ms_ += dt_ms;
+    if (epoch_save_timer_ms_ >= EPOCH_SAVE_INTERVAL_MS) {
+        epoch_save_timer_ms_ = 0;
+        modesp::nvs_helper::write_i32("dlog", "lke", static_cast<int32_t>(epoch));
+    }
+}
+
+bool DataLoggerModule::restamp(uint32_t& ts, bool in_current_session, bool& approx) const {
+    approx = false;
+    if (ts >= modesp::MIN_VALID_EPOCH) return true;  // мітка вже реальна
+
+    if (boot_epoch_ == 0) {
+        // Годинник у цій сесії ще не синхронізовано — відновити нічим. Віддавати
+        // не можна: хмара відкине мітку, а курсор при цьому просунеться і запис
+        // згине. Чекаємо синхронізації, після неї запис піде з реальним часом.
+        return false;
+    }
+
+    if (in_current_session) {
+        ts += boot_epoch_;  // точний зсув сесії
+        return true;
+    }
+
+    // Попередня сесія: uptime обнулявся, тривалість паузи в живленні не знає
+    // ніхто. Обмежуємо з обох боків — пізніше за останній відомий час, раніше
+    // за старт поточної сесії — і віддаємо з прапорцем «наближено».
+    approx = true;
+    if (last_known_epoch_ == 0 || last_known_epoch_ >= boot_epoch_) {
+        // Немає нижньої межі: вигадувати мітку гірше, ніж визнати прогалину.
+        // Лишаємо як є — хмара відкине запис як мітку нижче MIN_VALID_EPOCH.
+        return true;
+    }
+    uint32_t est = last_known_epoch_ + ts;
+    if (est >= boot_epoch_) est = boot_epoch_ - 1;
+    ts = est;
+    return true;
+}
+
+uint32_t DataLoggerModule::read_and_restamp(const char* path, size_t record_size,
+                                            uint8_t file_idx, uint32_t byte_offset,
+                                            uint8_t session_file, uint32_t session_offset,
+                                            void* buf, uint32_t max_count,
+                                            uint8_t* approx_out) {
+    uint32_t got = read_records_from_file(path, record_size, byte_offset, buf, max_count);
+    auto* bytes = static_cast<uint8_t*>(buf);
+
+    for (uint32_t i = 0; i < got; i++) {
+        uint32_t pos = byte_offset + i * static_cast<uint32_t>(record_size);
+        // Лексикографічне (файл, зсув): .old (0) впорядкована перед current (1)
+        bool in_session = (file_idx > session_file) ||
+                          (file_idx == session_file && pos >= session_offset);
+
+        // Мітка лежить першою в обох типах записів (static_assert у заголовку)
+        uint32_t* ts = reinterpret_cast<uint32_t*>(bytes + i * record_size);
+        bool approx = false;
+        if (!restamp(*ts, in_session, approx)) {
+            // Обрізаємо батч — курсор не рухається, записи лишаються на flash
+            ESP_LOGD(TAG, "Backfill: %lu записів чекають синхронізації годинника",
+                     (unsigned long)(got - i));
+            return i;
+        }
+        if (approx_out) approx_out[i] = approx ? 1 : 0;
+    }
+    return got;
+}
+
 // ── Backfill sync position (NVS persistence) ──
 
 void DataLoggerModule::load_sync_pos() {
     int32_t v = 0;
+    // «Останній відомий час» від попереднього завантаження — нижня межа для
+    // записів попередніх сесій. Читається один раз і далі не змінюється:
+    // періодичні записи в NVS готують межу для НАСТУПНОГО завантаження.
+    if (modesp::nvs_helper::read_i32("dlog", "lke", v) && v > 0)
+        last_known_epoch_ = static_cast<uint32_t>(v);
+    v = 0;
     if (modesp::nvs_helper::read_i32("dlog", "tsync", v))
         temp_sync_offset_ = static_cast<uint32_t>(v);
     int32_t f = 1;
@@ -739,9 +863,12 @@ uint32_t DataLoggerModule::get_unsync_temp_count() {
     return total;
 }
 
-uint32_t DataLoggerModule::read_unsync_temp(void* buf, uint32_t max_count) {
+uint32_t DataLoggerModule::read_unsync_temp(void* buf, uint32_t max_count,
+                                            uint8_t* approx_out) {
     const char* file = (temp_sync_file_ == 0) ? TEMP_OLD_FILE : TEMP_FILE;
-    return read_records_from_file(file, sizeof(TempRecord), temp_sync_offset_, buf, max_count);
+    return read_and_restamp(file, sizeof(TempRecord), temp_sync_file_, temp_sync_offset_,
+                            temp_session_file_, temp_session_offset_,
+                            buf, max_count, approx_out);
 }
 
 void DataLoggerModule::advance_temp_sync(uint32_t count) {
@@ -773,9 +900,12 @@ uint32_t DataLoggerModule::get_unsync_event_count() {
     return total;
 }
 
-uint32_t DataLoggerModule::read_unsync_events(void* buf, uint32_t max_count) {
+uint32_t DataLoggerModule::read_unsync_events(void* buf, uint32_t max_count,
+                                              uint8_t* approx_out) {
     const char* file = (event_sync_file_ == 0) ? EVENT_OLD_FILE : EVENT_FILE;
-    return read_records_from_file(file, sizeof(EventRecord), event_sync_offset_, buf, max_count);
+    return read_and_restamp(file, sizeof(EventRecord), event_sync_file_, event_sync_offset_,
+                            event_session_file_, event_session_offset_,
+                            buf, max_count, approx_out);
 }
 
 void DataLoggerModule::advance_event_sync(uint32_t count) {

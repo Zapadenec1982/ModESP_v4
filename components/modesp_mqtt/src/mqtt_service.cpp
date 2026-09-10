@@ -440,12 +440,6 @@ int MqttService::format_value(const StateValue& val, char* buf, size_t buf_size)
 void MqttService::publish_state() {
     if (!client_ || !state_) return;
 
-    // Системні ключі (OTA статус) — публікуються поряд зі згенерованими
-    static constexpr const char* SYS_KEYS[] = {
-        "_ota.status", "_ota.progress", "_ota.error"
-    };
-    static constexpr size_t SYS_KEYS_COUNT = sizeof(SYS_KEYS) / sizeof(SYS_KEYS[0]);
-
     // 1. Згенеровані module keys (equipment.*, protection.*, etc.)
     for (size_t i = 0; i < gen::MQTT_PUBLISH_COUNT && i < MAX_PUBLISH_KEYS; i++) {
         auto val = state_->get(gen::MQTT_PUBLISH[i]);
@@ -474,12 +468,13 @@ void MqttService::publish_state() {
         last_payloads_[i][sizeof(last_payloads_[i]) - 1] = '\0';
     }
 
-    // 2. System keys (_ota.status, _ota.progress, _ota.error)
-    for (size_t j = 0; j < SYS_KEYS_COUNT; j++) {
+    // 2. Системні ключі стану (_ota.status, _ota.progress, _ota.error)
+    bool ota_changed = false;
+    for (size_t j = 0; j < SYS_STATE_COUNT; j++) {
         size_t cache_idx = gen::MQTT_PUBLISH_COUNT + j;
         if (cache_idx >= MAX_PUBLISH_KEYS) break;
 
-        auto val = state_->get(SYS_KEYS[j]);
+        auto val = state_->get(SYS_STATE_KEYS[j]);
         if (!val.has_value()) continue;
 
         char payload[32];
@@ -499,15 +494,105 @@ void MqttService::publish_state() {
         }
 
         char topic[128];
-        snprintf(topic, sizeof(topic), "%s/state/%s", prefix_, SYS_KEYS[j]);
+        snprintf(topic, sizeof(topic), "%s/state/%s", prefix_, SYS_STATE_KEYS[j]);
         esp_mqtt_client_publish(client_, topic, payload, len, 0, 0);
-        ESP_LOGD(TAG, "SYS publish: %s = '%s'", SYS_KEYS[j], payload);
+        ESP_LOGD(TAG, "SYS publish: %s = '%s'", SYS_STATE_KEYS[j], payload);
 
         strncpy(last_payloads_[cache_idx], payload, sizeof(last_payloads_[cache_idx]) - 1);
         last_payloads_[cache_idx][sizeof(last_payloads_[cache_idx]) - 1] = '\0';
+        ota_changed = true;
     }
 
+    // 3. Хід OTA окремим топіком — хмара читає його, а не state/_ota.*
+    if (ota_changed) publish_ota_progress();
+
     last_version_ = state_->version();
+}
+
+// ── OTA progress: {prefix}/ota ──────────────────────────────────
+//
+// state/_ota.* хмара відкидає свідомо: ключі на «_» — це захист від підміни
+// внутрішніх полів стану. Тому хід OTA йде окремим топіком, як і backfill.
+// Без нього хмара визначає успіх непрямо (fw у heartbeat), а невдачу не
+// визначає взагалі — чекає таймаут і пише error = 'timeout', хоча прошивка
+// знає точну причину.
+
+/// Копіює рядок у JSON-значення, вирізаючи те, що зламало б payload.
+/// Причини відмови OTA — короткий фіксований набір ASCII-кодів, тож повне
+/// екранування не потрібне, а захист від зіпсованого рядка потрібен.
+static void json_str_copy(char* dst, size_t dst_size, const char* src) {
+    size_t o = 0;
+    for (size_t i = 0; src[i] && o + 1 < dst_size; i++) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c < 0x20 || c == '"' || c == '\\') continue;
+        dst[o++] = static_cast<char>(c);
+    }
+    dst[o] = '\0';
+}
+
+void MqttService::publish_ota_progress() {
+    if (!connected_ || !client_ || !state_) return;
+
+    // Статус
+    char status[24] = "";
+    auto st_v = state_->get("_ota.status");
+    if (st_v.has_value()) {
+        char raw[32];
+        if (format_value(st_v.value(), raw, sizeof(raw)) > 0)
+            json_str_copy(status, sizeof(status), raw);
+    }
+    // "idle" — стан спокою, звітувати нічого
+    if (status[0] == '\0' || strcmp(status, "idle") == 0) return;
+
+    // Прогрес
+    int32_t pct = 0;
+    auto p_v = state_->get("_ota.progress");
+    if (p_v.has_value() && etl::holds_alternative<int32_t>(p_v.value()))
+        pct = etl::get<int32_t>(p_v.value());
+
+    // Зміна стану звітується завжди, прогрес — на кожні 10%
+    int decile = static_cast<int>(pct / 10);
+    bool status_changed = (strcmp(status, last_ota_status_) != 0);
+    if (!status_changed && decile == last_ota_decile_) return;
+    strncpy(last_ota_status_, status, sizeof(last_ota_status_) - 1);
+    last_ota_status_[sizeof(last_ota_status_) - 1] = '\0';
+    last_ota_decile_ = decile;
+
+    char json[192];
+    int pos = snprintf(json, sizeof(json),
+                       "{\"v\":1,\"st\":\"%s\",\"p\":%ld", status, (long)pct);
+
+    // Причина відмови — лише при st="error", коротким машинним кодом
+    if (strcmp(status, "error") == 0) {
+        auto e_v = state_->get("_ota.error");
+        if (e_v.has_value()) {
+            char raw[64], esc[64];
+            if (format_value(e_v.value(), raw, sizeof(raw)) > 0) {
+                json_str_copy(esc, sizeof(esc), raw);
+                if (esc[0] != '\0' && pos < (int)sizeof(json))
+                    pos += snprintf(json + pos, sizeof(json) - pos, ",\"e\":\"%s\"", esc);
+            }
+        }
+    }
+
+    // Цільова версія — дає хмарі звʼязати повідомлення з OTA-завданням
+    auto v_v = state_->get("_ota.target");
+    if (v_v.has_value()) {
+        char raw[40], esc[40];
+        if (format_value(v_v.value(), raw, sizeof(raw)) > 0) {
+            json_str_copy(esc, sizeof(esc), raw);
+            if (esc[0] != '\0' && pos < (int)sizeof(json))
+                pos += snprintf(json + pos, sizeof(json) - pos, ",\"ver\":\"%s\"", esc);
+        }
+    }
+
+    if (pos < (int)sizeof(json)) pos += snprintf(json + pos, sizeof(json) - pos, "}");
+    if (pos >= (int)sizeof(json)) pos = sizeof(json) - 1;  // clamp
+
+    char topic[96];
+    snprintf(topic, sizeof(topic), "%s/ota", prefix_);
+    esp_mqtt_client_publish(client_, topic, json, pos, 1, 0);  // QoS 1
+    ESP_LOGI(TAG, "OTA report: %s", json);
 }
 
 void MqttService::publish_params() {
@@ -592,21 +677,25 @@ void MqttService::publish_backfill() {
 
     // Alternate between temp and events batches for balanced sync
     if (!backfill_temp_done_) {
-        // ── Temp records batch (10 per batch, ~63B each = ~640B JSON) ──
+        // ── Temp records batch (10 per batch, ~71B each = ~720B JSON) ──
         TempRecord batch[10];
-        uint32_t count = backfill_provider_->read_unsync_temp(batch, 10);
+        uint8_t approx[10] = {};
+        uint32_t count = backfill_provider_->read_unsync_temp(batch, 10, approx);
         if (count > 0) {
-            char json[700];
+            char json[800];
             int pos = snprintf(json, sizeof(json), "{\"v\":1,\"r\":[");
             for (uint32_t i = 0; i < count; i++) {
                 if (pos >= (int)sizeof(json)) break;
                 if (i > 0) json[pos++] = ',';
                 if (pos >= (int)sizeof(json)) break;
+                // "ap":1 — час наближений (сесія до синхронізації годинника):
+                // інженерний перегляд такі точки показує, звіт HACCP виключає
                 pos += snprintf(json + pos, sizeof(json) - pos,
-                    "{\"t\":%lu,\"a\":%d,\"e\":%d,\"c\":%d,\"s\":%d}",
+                    "{\"t\":%lu,\"a\":%d,\"e\":%d,\"c\":%d,\"s\":%d%s}",
                     (unsigned long)batch[i].timestamp,
                     (int)batch[i].ch[0], (int)batch[i].ch[1],
-                    (int)batch[i].ch[2], (int)batch[i].ch[3]);
+                    (int)batch[i].ch[2], (int)batch[i].ch[3],
+                    approx[i] ? ",\"ap\":1" : "");
             }
             if (pos < (int)sizeof(json)) pos += snprintf(json + pos, sizeof(json) - pos, "]}");
             if (pos >= (int)sizeof(json)) pos = sizeof(json) - 1;  // clamp: ніколи не публікувати поза буфером
@@ -629,7 +718,8 @@ void MqttService::publish_backfill() {
     } else if (!backfill_events_done_) {
         // ── Event records batch (10 per batch, ~35B each = ~370B JSON) ──
         EventRecord batch[10];
-        uint32_t count = backfill_provider_->read_unsync_events(batch, 10);
+        uint8_t approx[10] = {};
+        uint32_t count = backfill_provider_->read_unsync_events(batch, 10, approx);
         if (count > 0) {
             char json[500];
             int pos = snprintf(json, sizeof(json), "{\"v\":1,\"e\":[");
@@ -638,9 +728,10 @@ void MqttService::publish_backfill() {
                 if (i > 0) json[pos++] = ',';
                 if (pos >= (int)sizeof(json)) break;
                 pos += snprintf(json + pos, sizeof(json) - pos,
-                    "{\"t\":%lu,\"ty\":%u}",
+                    "{\"t\":%lu,\"ty\":%u%s}",
                     (unsigned long)batch[i].timestamp,
-                    (unsigned)batch[i].event_type);
+                    (unsigned)batch[i].event_type,
+                    approx[i] ? ",\"ap\":1" : "");
             }
             if (pos < (int)sizeof(json)) pos += snprintf(json + pos, sizeof(json) - pos, "]}");
             if (pos >= (int)sizeof(json)) pos = sizeof(json) - 1;  // clamp: ніколи не публікувати поза буфером

@@ -12,7 +12,10 @@
  * Status feedback via SharedState:
  *   _ota.status   — "idle" | "downloading" | "verifying" | "rebooting" | "error"
  *   _ota.progress — 0..100 (download percentage)
- *   _ota.error    — error description or ""
+ *   _ota.target   — цільова версія прошивки ("" поза OTA)
+ *   _ota.error    — коротка МАШИННА причина відмови або "" (людський текст —
+ *                   у логах). Набір кодів — контракт з хмарою:
+ *                   docs/CLOUD_INTEGRATION.md §7.
  */
 
 #pragma once

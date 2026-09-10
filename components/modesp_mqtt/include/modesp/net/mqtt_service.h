@@ -16,6 +16,7 @@
 #include "modesp/backfill_provider.h"
 #include "esp_http_server.h"
 #include "mqtt_client.h"
+#include "mqtt_topics.h"
 
 namespace modesp {
 
@@ -84,18 +85,35 @@ private:
     uint32_t heartbeat_timer_ms_ = 0;
     static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 30000; // 30s
 
-    // Кеш останніх опублікованих значень для delta-publish
-    // gen::MQTT_PUBLISH_COUNT (50) + system keys (_ota.status/progress/error) = 53
-    static constexpr size_t MAX_PUBLISH_KEYS = 56;
+    // Системні ключі стану поза маніфестами (публікуються в publish_state()).
+    static constexpr const char* SYS_STATE_KEYS[] = {
+        "_ota.status", "_ota.progress", "_ota.error"
+    };
+    static constexpr size_t SYS_STATE_COUNT =
+        sizeof(SYS_STATE_KEYS) / sizeof(SYS_STATE_KEYS[0]);
+
+    // Кеш останніх опублікованих значень для delta-publish.
+    // Межа виводиться з генератора, а не з константи: інакше додавання ключа в
+    // маніфест мовчки виштовхує хвіст списку з публікації (саме це й сталося —
+    // при MQTT_PUBLISH_COUNT == 56 і межі 56 системні _ota.* не публікувались).
+    static constexpr size_t MAX_PUBLISH_KEYS = gen::MQTT_PUBLISH_COUNT + SYS_STATE_COUNT;
     // 16B covers float/int/bool/alarm_code payloads; longer strings (OTA errors)
     // truncate in cache → extra publish, harmless for rare events
     char last_payloads_[MAX_PUBLISH_KEYS][16] = {};
+
+    // Останній звіт у {prefix}/ota — прогрес звітується декадами, щоб довге
+    // завантаження не вилилось у сотню QoS-1 повідомлень.
+    char last_ota_status_[24] = {};
+    int  last_ota_decile_ = -1;
 
     // Internal
     void load_config();
     bool start_client();
     void stop_client();
     void publish_state();
+    /// Хід OTA окремим топіком {prefix}/ota — state/_ota.* хмара відкидає
+    /// свідомо (захист від підміни внутрішнього стану ключами на «_»).
+    void publish_ota_progress();
     void publish_params();  // One-shot: publish all writable param current values
     void publish_alarms_retained();
     void publish_heartbeat();

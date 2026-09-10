@@ -12,7 +12,15 @@
 #include <esp_http_server.h>
 #include <etl/vector.h>
 #include <cstdint>
+#include <cstddef>
 #include <climits>
+
+/// Корінь файлів логера на LittleFS. Перевизначається в host-тестах
+/// (-DMODESP_LOG_DIR="..."), щоб flush/rotate/backfill тестувались без прав
+/// на /data і без залежності від платформи.
+#ifndef MODESP_LOG_DIR
+#define MODESP_LOG_DIR "/data/log"
+#endif
 
 /// Sentinel: канал не логується або датчик відсутній
 static constexpr int16_t TEMP_NO_DATA = INT16_MIN;  // -32768
@@ -45,14 +53,24 @@ struct TempRecord {
 };
 static_assert(sizeof(TempRecord) == 16, "TempRecord must be 16 bytes");
 
-/// Тип події
+/// Тип події.
+///
+/// НОМЕРИ — КОНТРАКТ З ПОЛЬОВИМИ ПРИСТРОЯМИ. У флеші вже прошитих контролерів
+/// лежать записи зі старими номерами, тож перенумеровувати не можна ніколи:
+/// лише додавати в кінець. Хмара підписує архівні події за цими номерами.
+///
+/// `@cloud <name>` — канонічне імʼя типу в хмарі. Без анотації імʼя виводиться
+/// механічно (EVENT_ прибирається, решта в нижній регістр), тож анотація
+/// потрібна лише там, де скорочення треба розгорнути. Генератор
+/// (tools/generate_ui.py) віддає таблицю в docs/event_types.json — це той файл,
+/// з яким хмара звіряє свою таблицю в CI.
 enum EventType : uint8_t {
     EVENT_COMPRESSOR_ON   = 1,
     EVENT_COMPRESSOR_OFF  = 2,
     EVENT_DEFROST_START   = 3,
     EVENT_DEFROST_END     = 4,
-    EVENT_ALARM_HIGH      = 5,
-    EVENT_ALARM_LOW       = 6,
+    EVENT_ALARM_HIGH      = 5,   ///< @cloud alarm_high_temp
+    EVENT_ALARM_LOW       = 6,   ///< @cloud alarm_low_temp
     EVENT_ALARM_CLEAR     = 7,
     EVENT_DOOR_OPEN       = 8,
     EVENT_DOOR_CLOSE      = 9,
@@ -60,17 +78,17 @@ enum EventType : uint8_t {
     // Phase 17 — protection alarms
     EVENT_ALARM_SENSOR1   = 11,
     EVENT_ALARM_SENSOR2   = 12,
-    EVENT_ALARM_CONT_RUN  = 13,
+    EVENT_ALARM_CONT_RUN  = 13,  ///< @cloud alarm_continuous_run
     EVENT_ALARM_PULLDOWN  = 14,
-    EVENT_ALARM_SHORT_CYC = 15,
-    EVENT_ALARM_RAPID_CYC = 16,
-    EVENT_ALARM_RATE_RISE = 17,
+    EVENT_ALARM_SHORT_CYC = 15,  ///< @cloud alarm_short_cycle
+    EVENT_ALARM_RAPID_CYC = 16,  ///< @cloud alarm_rapid_cycle
+    EVENT_ALARM_RATE_RISE = 17,  ///< @cloud alarm_rate
     EVENT_ALARM_DOOR      = 18,
     // Escalation / condenser — закриває audit-gap (lockout/block раніше не логувались)
     EVENT_ALARM_LOCKOUT    = 19,  ///< permanent lockout (manual reset)
-    EVENT_ALARM_COMP_BLOCK = 20,  ///< forced-off (continuous run)
+    EVENT_ALARM_COMP_BLOCK = 20,  ///< @cloud alarm_compressor_block — forced-off (continuous run)
     EVENT_ALARM_CONDENSER  = 21,  ///< condenser over-temp (level 1)
-    EVENT_ALARM_COND_BLOCK = 22,  ///< condenser block (level 2, manual reset)
+    EVENT_ALARM_COND_BLOCK = 22,  ///< @cloud alarm_condenser_block — condenser block (level 2, manual reset)
 };
 
 /// Запис події (8 bytes, aligned)
@@ -80,6 +98,11 @@ struct EventRecord {
     uint8_t  _pad[3];      ///< alignment
 };
 static_assert(sizeof(EventRecord) == 8, "EventRecord must be 8 bytes");
+
+// Ре-штампування міток (read_and_restamp) працює з обома типами записів через
+// зсув 0 — мітка мусить лежати першою в обох.
+static_assert(offsetof(TempRecord, timestamp) == 0, "timestamp must be first in TempRecord");
+static_assert(offsetof(EventRecord, timestamp) == 0, "timestamp must be first in EventRecord");
 
 class DataLoggerModule : public modesp::BaseModule, public modesp::BackfillProvider {
 public:
@@ -100,13 +123,24 @@ public:
 
     // ── BackfillProvider interface ──
     uint32_t get_unsync_temp_count() override;
-    uint32_t read_unsync_temp(void* buf, uint32_t max_count) override;
+    uint32_t read_unsync_temp(void* buf, uint32_t max_count,
+                              uint8_t* approx_out = nullptr) override;
     void advance_temp_sync(uint32_t count) override;
     uint32_t get_unsync_event_count() override;
-    uint32_t read_unsync_events(void* buf, uint32_t max_count) override;
+    uint32_t read_unsync_events(void* buf, uint32_t max_count,
+                                uint8_t* approx_out = nullptr) override;
     void advance_event_sync(uint32_t count) override;
     void on_disconnect_flush() override;
     void save_sync_position() override;
+
+protected:
+    /// Системний UNIX-час у секундах (0 = годинник недоступний).
+    /// virtual — seam для host-тестів: годинник підміняється підкласом.
+    virtual uint32_t clock_epoch() const;
+
+    /// Монотонний uptime у секундах від старту (переживає лише поточну сесію).
+    /// virtual — seam для host-тестів.
+    virtual uint32_t clock_uptime() const;
 
 private:
     // ── RAM буфери ──
@@ -153,8 +187,44 @@ private:
     uint8_t  event_sync_file_ = 1;
     uint32_t nvs_write_count_ = 0;
 
+    // ── Відновлення міток, зроблених до синхронізації годинника ──
+    //
+    // Апаратного RTC у пристрої немає, тож після зникнення живлення годинник
+    // стартує з нуля і записи до першої синхронізації SNTP мають мітку-uptime.
+    // Хмара такі мітки відкидає (< MIN_VALID_EPOCH), тому вони відновлюються
+    // на читанні: uptime монотонний від старту, а в момент синхронізації відомі
+    // обидві величини, отже boot_epoch = epoch_now − uptime_now, і далі
+    // t_real = t_uptime + boot_epoch. Похибка — лише похибка самого SNTP.
+    //
+    // Рівняння діє в межах ОДНОЇ сесії. Записи попередніх сесій відрізняються
+    // за позицією запису (межа знімається на старті), і для них час лишається
+    // наближеним — точний відновити без RTC неможливо.
+
+    /// epoch на момент uptime == 0. 0 = годинник у цій сесії ще не синхронізовано.
+    uint32_t boot_epoch_ = 0;
+    /// Останній epoch, відомий пристрою ДО цього завантаження (з NVS).
+    /// Нижня межа для записів попередніх сесій. 0 = невідомо.
+    uint32_t last_known_epoch_ = 0;
+    /// Межа «поточна сесія / попередні»: позиція запису на старті сесії.
+    uint32_t temp_session_offset_ = 0;
+    uint8_t  temp_session_file_ = 1;
+    uint32_t event_session_offset_ = 0;
+    uint8_t  event_session_file_ = 1;
+    /// Таймер періодичної фіксації last_known_epoch у NVS
+    uint32_t epoch_save_timer_ms_ = 0;
+
     void load_sync_pos();
     void save_sync_pos();
+    void capture_session_start();
+    void update_boot_epoch(uint32_t dt_ms);
+    /// Ре-штампування однієї мітки. false = віддавати запис ще не можна
+    /// (годинник не синхронізовано — чекаємо, щоб не втратити дані).
+    bool restamp(uint32_t& ts, bool in_current_session, bool& approx) const;
+    /// Читання батчу з ре-штампуванням міток (спільне для temp і events)
+    uint32_t read_and_restamp(const char* path, size_t record_size,
+                              uint8_t file_idx, uint32_t byte_offset,
+                              uint8_t session_file, uint32_t session_offset,
+                              void* buf, uint32_t max_count, uint8_t* approx_out);
     uint32_t count_records_in_file(const char* path, size_t record_size) const;
     uint32_t read_records_from_file(const char* path, size_t record_size,
                                      uint32_t byte_offset, void* buf, uint32_t max_count);
@@ -174,11 +244,15 @@ private:
     /// Допоміжна: int16 → JSON "null" або число
     static int append_temp_val(char* buf, size_t sz, int16_t val);
 
-    static constexpr const char* LOG_DIR        = "/data/log";
-    static constexpr const char* TEMP_FILE      = "/data/log/temp.bin";
-    static constexpr const char* TEMP_OLD_FILE  = "/data/log/temp.old";
-    static constexpr const char* EVENT_FILE     = "/data/log/events.bin";
-    static constexpr const char* EVENT_OLD_FILE = "/data/log/events.old";
+    static constexpr const char* LOG_DIR        = MODESP_LOG_DIR;
+    static constexpr const char* TEMP_FILE      = MODESP_LOG_DIR "/temp.bin";
+    static constexpr const char* TEMP_OLD_FILE  = MODESP_LOG_DIR "/temp.old";
+    static constexpr const char* EVENT_FILE     = MODESP_LOG_DIR "/events.bin";
+    static constexpr const char* EVENT_OLD_FILE = MODESP_LOG_DIR "/events.old";
+    static constexpr const char* TRUNC_TMP_FILE = MODESP_LOG_DIR "/_trunc.tmp";
     static constexpr size_t      EVENT_MAX_SIZE = 16384;  // 16 KB hard limit
     static constexpr uint32_t    FLUSH_INTERVAL_MS = 600000;  // 10 хвилин
+    /// Як часто фіксувати last_known_epoch у NVS. 15 хв = 96 записів/добу —
+    /// компроміс між точністю нижньої межі й зносом NVS.
+    static constexpr uint32_t    EPOCH_SAVE_INTERVAL_MS = 900000;  // 15 хвилин
 };
